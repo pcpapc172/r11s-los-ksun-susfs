@@ -2,6 +2,10 @@ name: WildKernel r11s 6.6 (unofficial)
 on:
   workflow_dispatch:
     inputs:
+      mac80211:
+        description: Build the standard mac80211 module as a separate artifact
+        type: boolean
+        default: false
       nomount:     { type: boolean, default: true }
       bbg:         { type: boolean, default: true }
       unicodefix:  { type: boolean, default: true }
@@ -154,6 +158,7 @@ jobs:
         uses: ./.github/actions/abi-export
 
       - name: Restore ccache
+        id: restore_ccache
         uses: actions/cache/restore@v4
         with:
           path: .ccache
@@ -161,6 +166,8 @@ jobs:
           restore-keys: ccache-r11s-r596125-
 
       - name: Build with Docker and restored ccache
+        env:
+          BUILD_MAC80211: ${{ inputs.mac80211 }}
         run: |
           set -euo pipefail
           mkdir -p "$CCACHE_DIR"
@@ -168,17 +175,21 @@ jobs:
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$COMMON" \
             -e HOME=/tmp -e CCACHE_DIR -e CCACHE_MAXSIZE -e CCACHE_COMPILERCHECK \
             -e KBUILD_BUILD_TIMESTAMP -e KBUILD_BUILD_USER=runner -e KBUILD_BUILD_HOST=github \
-            -e GKI_DEFCONFIG -e COMMON -e ROOT -e KERNEL_VER -e ANDROID_VER \
+            -e BUILD_MAC80211 -e GKI_DEFCONFIG -e COMMON -e ROOT -e KERNEL_VER -e ANDROID_VER \
             r11s-builder:r596125 bash -euo pipefail -s <<'BUILD'
           LLVM_BIN=/opt/clang-r596125/bin
           clang --version
           ccache -z
           trap 'ccache -s' EXIT
+          touch "$COMMON/.ccache-started"
           mk=(make ARCH=arm64 O=out LLVM="$LLVM_BIN/" CC="ccache $LLVM_BIN/clang")
           "${mk[@]}" r11s_defconfig
           # USB Arsenal enables generic RNDIS. Samsung provides its own vendor module.
           scripts/config --file out/.config --disable USB_CONFIGFS_RNDIS --disable USB_F_RNDIS \
             --module USB_CONFIGFS_RNDIS_MP --module USB_F_RNDIS_MP
+          if [[ "$BUILD_MAC80211" == true ]]; then
+            scripts/config --file out/.config --module MAC80211
+          fi
           "${mk[@]}" olddefconfig
           for opt in MODVERSIONS CC_HAS_COUNTED_BY KSU KSU_SUSFS; do
             grep -qx "CONFIG_${opt}=y" out/.config || { echo "::error::CONFIG_$opt must be enabled"; exit 1; }
@@ -191,7 +202,89 @@ jobs:
             grep -qx "CONFIG_${opt}=m" out/.config || { echo "::error::CONFIG_$opt must remain modular"; exit 1; }
           done
           "${mk[@]}" -j"$(nproc)" Image
+          if [[ "$BUILD_MAC80211" == true ]]; then
+            for opt in MAC80211 CFG80211 RFKILL CRYPTO_LIB_ARC4; do
+              grep -qx "CONFIG_${opt}=m" out/.config || { echo "::error::Expected CONFIG_$opt=m"; exit 1; }
+            done
+            # Include modular dependencies in the same modpost pass.
+            "${mk[@]}" -j"$(nproc)" net/rfkill/rfkill.ko lib/crypto/libarc4.ko \
+              net/wireless/cfg80211.ko net/mac80211/mac80211.ko
+            mod=out/net/mac80211/mac80211.ko
+            test "$(modinfo -F name "$mod")" = mac80211
+            test "$(modinfo -F vermagic "$mod" | cut -d ' ' -f1)" = "$(cat out/include/config/kernel.release)"
+            mkdir -p out/mac80211-artifact
+            cp "$mod" out/include/config/kernel.release out/mac80211-artifact/
+            modinfo "$mod" > out/mac80211-artifact/modinfo.txt
+            modprobe --show-modversions "$mod" > out/mac80211-artifact/imports.txt
+            (cd out/mac80211-artifact && sha256sum mac80211.ko > SHA256SUMS)
+          fi
           BUILD
+
+      - name: Check for compiler cache entries
+        id: cache_ready
+        if: always()
+        run: |
+          if [[ -f xt/.ccache-started && -n "$(find .ccache -type f -name '*R' -print -quit)" ]]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            du -sh .ccache
+          else
+            echo "::notice::No compiler results to save. Keeping the previous cache."
+          fi
+
+      - name: Save ccache
+        if: always() && steps.cache_ready.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-r11s-r596125-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify ccache upload (attempt 1)
+        id: verify_cache_1
+        if: always() && steps.cache_ready.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-r11s-r596125-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+
+      - name: Retry ccache upload
+        if: always() && steps.cache_ready.outputs.ready == 'true' && steps.verify_cache_1.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-r11s-r596125-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Verify ccache upload (attempt 2)
+        id: verify_cache_2
+        if: always() && steps.cache_ready.outputs.ready == 'true' && steps.verify_cache_1.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-r11s-r596125-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+
+      - name: Report compiler cache status
+        if: always() && steps.cache_ready.outputs.ready == 'true'
+        env:
+          RESTORED: ${{ steps.restore_ccache.outputs.cache-matched-key }}
+          VERIFIED: ${{ steps.verify_cache_1.outputs.cache-hit == 'true' || steps.verify_cache_2.outputs.cache-hit == 'true' }}
+        run: |
+          echo "Compiler cache restored from \`${RESTORED:-none}\`. New cache verified: $VERIFIED." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$VERIFIED" != true ]]; then
+            echo "::warning::Could not confirm ccache upload after two attempts."
+          fi
+
+      - name: Upload standard mac80211 module for compatibility testing
+        if: inputs.mac80211
+        uses: actions/upload-artifact@v6
+        with:
+          name: r11s-mac80211
+          path: xt/out/mac80211-artifact/
+          if-no-files-found: error
 
       - name: Check changed exports against original r11s boot image
         run: |
@@ -242,13 +335,6 @@ jobs:
             xt/out/.config
             xt/out/vmlinux.symvers
             xt/out/include/config/kernel.release
-
-      - name: Save ccache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: ccache-r11s-r596125-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Package AnyKernel3
         run: cp "$COMMON/out/arch/arm64/boot/Image" "$ANYKERNEL3/Image" && rm -rf "$ANYKERNEL3/.git"
