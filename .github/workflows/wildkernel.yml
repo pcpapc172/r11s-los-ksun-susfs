@@ -79,6 +79,13 @@ jobs:
           cache-from: type=gha,scope=r11s-clang-r596125-v1
           cache-to: type=gha,scope=r11s-clang-r596125-v1,mode=max,timeout=20m,ignore-error=true
 
+      - name: Check out the AWDL patch
+        uses: actions/checkout@v5
+        with:
+          path: awdl-port
+          sparse-checkout: airdrop
+          persist-credentials: false
+
       - name: WildKernels patches and AnyKernel3
         uses: ./.github/actions/dependencies
 
@@ -165,6 +172,9 @@ jobs:
           key: ccache-r11s-r596125-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-r11s-r596125-
 
+      - name: Apply AWDL patch to WLAN
+        run: git -C "$COMMON" apply "$GITHUB_WORKSPACE/awdl-port/airdrop/wlan-awdl.patch"
+
       - name: Build with Docker and restored ccache
         env:
           BUILD_MAC80211: ${{ inputs.mac80211 }}
@@ -202,22 +212,20 @@ jobs:
             grep -qx "CONFIG_${opt}=m" out/.config || { echo "::error::CONFIG_$opt must remain modular"; exit 1; }
           done
           "${mk[@]}" -j"$(nproc)" Image
-          if [[ "$BUILD_MAC80211" == true ]]; then
-            for opt in MAC80211 CFG80211 RFKILL CRYPTO_LIB_ARC4; do
-              grep -qx "CONFIG_${opt}=m" out/.config || { echo "::error::Expected CONFIG_$opt=m"; exit 1; }
-            done
-            # Include modular dependencies in the same modpost pass.
-            "${mk[@]}" -j"$(nproc)" net/rfkill/rfkill.ko lib/crypto/libarc4.ko \
-              net/wireless/cfg80211.ko net/mac80211/mac80211.ko
-            mod=out/net/mac80211/mac80211.ko
-            test "$(modinfo -F name "$mod")" = mac80211
-            test "$(modinfo -F vermagic "$mod" | cut -d ' ' -f1)" = "$(cat out/include/config/kernel.release)"
-            mkdir -p out/mac80211-artifact
-            cp "$mod" out/include/config/kernel.release out/mac80211-artifact/
-            modinfo "$mod" > out/mac80211-artifact/modinfo.txt
-            modprobe --show-modversions "$mod" > out/mac80211-artifact/imports.txt
-            (cd out/mac80211-artifact && sha256sum mac80211.ko > SHA256SUMS)
-          fi
+          "${mk[@]}" -j"$(nproc)" \
+            net/rfkill/rfkill.ko net/wireless/cfg80211.ko \
+            drivers/wlan/platform/cnss_utils/cnss_utils.ko \
+            drivers/wlan/platform/cnss_genl/cnss_nl.ko \
+            drivers/wlan/platform/cnss_prealloc/cnss_prealloc.ko \
+            drivers/wlan/platform/cnss2/cnss2.ko \
+            drivers/wlan/qcacld-3.0/wlan.ko
+          mod=out/drivers/wlan/qcacld-3.0/wlan.ko
+          test "$(modinfo -F name "$mod")" = wlan
+          modinfo -F parm "$mod" | grep '^awdl_enable:'
+          mkdir -p out/airdrop-artifact
+          "$LLVM_BIN/llvm-strip" --strip-debug "$mod" -o out/airdrop-artifact/wlan.ko
+          modprobe --show-modversions "$mod" > out/airdrop-artifact/imports.txt
+          modinfo "$mod" > out/airdrop-artifact/modinfo.txt
           BUILD
 
       - name: Check for compiler cache entries
@@ -278,75 +286,9 @@ jobs:
             echo "::warning::Could not confirm ccache upload after two attempts."
           fi
 
-      - name: Upload standard mac80211 module for compatibility testing
-        if: inputs.mac80211
+      - name: Upload patched WLAN module
         uses: actions/upload-artifact@v6
         with:
-          name: r11s-mac80211
-          path: xt/out/mac80211-artifact/
+          name: r11s-6.6-airdrop-wlan
+          path: xt/out/airdrop-artifact/
           if-no-files-found: error
-
-      - name: Check changed exports against original r11s boot image
-        run: |
-          cd "$COMMON/out"
-          python3 - <<'PYTHON'
-          from pathlib import Path
-          expected = {
-              "__io_uring_cmd_do_in_task": 0x3dd33e20,
-              "devm_of_icc_get": 0x44dd44d0,
-              "icc_disable": 0xc06e62d7,
-              "icc_enable": 0x68d0ecd6,
-              "icc_get_name": 0x1ae2c5fc,
-              "icc_put": 0x726ed483,
-              "icc_set_bw": 0x55a03b91,
-              "icc_set_tag": 0xc4c4de5f,
-              "io_uring_cmd_do_in_task_lazy": 0xee1c81b7,
-              "io_uring_cmd_done": 0xdfbda9a8,
-              "io_uring_cmd_import_fixed": 0xc909fd5e,
-              "io_uring_cmd_sock": 0xaadcb589,
-              "of_icc_get": 0x8cc4b1b5,
-              "of_icc_get_by_index": 0x2348a137,
-          }
-          actual = {}
-          for line in Path("vmlinux.symvers").read_text().splitlines():
-              crc, symbol, *_ = line.split()
-              actual[symbol] = int(crc, 16)
-          if "rndis_add_hdr" in actual:
-              raise SystemExit("rndis_add_hdr must be provided by Samsung usb_f_rndis_mp.ko")
-          errors = []
-          for name, crc in expected.items():
-              value = actual.get(name)
-              observed = "missing" if value is None else f"{value:#010x}"
-              print(f"{name}: expected {crc:#010x}, built {observed}")
-              if value != crc:
-                  errors.append(name)
-          if errors:
-              raise SystemExit("Incompatible kernel exports: " + ", ".join(errors))
-          PYTHON
-
-      - name: Save build diagnostics
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: r11s-abi-diagnostics
-          include-hidden-files: true
-          if-no-files-found: ignore
-          path: |
-            xt/out/.config
-            xt/out/vmlinux.symvers
-            xt/out/include/config/kernel.release
-
-      - name: Package AnyKernel3
-        run: cp "$COMMON/out/arch/arm64/boot/Image" "$ANYKERNEL3/Image" && rm -rf "$ANYKERNEL3/.git"
-
-      - uses: actions/upload-artifact@v6
-        with:
-          name: WildKernel-r11s-6.6-AnyKernel3
-          path: AnyKernel3/**
-
-      - uses: actions/upload-artifact@v6
-        if: failure()
-        with:
-          name: rejects
-          path: xt/**/*.rej
-          if-no-files-found: ignore
