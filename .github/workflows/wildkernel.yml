@@ -216,7 +216,9 @@ jobs:
           test -s "$vendor_symvers"
           # The installed vendor modules supply these exports at runtime.
           # Keep modpost's unresolved, namespace, and GPL checks enabled.
-          "${mk[@]}" -j"$(nproc)" MODPOST="scripts/mod/modpost -i $vendor_symvers" \
+          grep -Fxq 'modpost-deps := $(MODPOST)' scripts/Makefile.modpost
+          sed -i '/^modpost-deps :=/a modpost-args += $(addprefix -i ,$(AWDL_VENDOR_SYMVERS))' scripts/Makefile.modpost
+          "${mk[@]}" -j"$(nproc)" AWDL_VENDOR_SYMVERS="$vendor_symvers" \
             drivers/wlan/qcacld-3.0/wlan.ko
           mod=out/drivers/wlan/qcacld-3.0/wlan.ko
           test "$(modinfo -F name "$mod")" = wlan
