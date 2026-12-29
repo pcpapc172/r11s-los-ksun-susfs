@@ -1,0 +1,148 @@
+name: WildKernel r11s 6.6 (unofficial)
+on:
+  workflow_dispatch:
+    inputs:
+      nomount:     { type: boolean, default: true }
+      bbg:         { type: boolean, default: true }
+      unicodefix:  { type: boolean, default: true }
+      droidspaces: { type: boolean, default: true }
+      usb_arsenal: { type: boolean, default: true }
+      ntsync:      { type: boolean, default: true }
+      bbrv3:       { type: boolean, default: true }
+      ipv6_nat:    { type: boolean, default: true }
+      ttl:         { type: boolean, default: true }
+
+env:
+  BRANCH: XT-LOS
+  KERNEL_VER: '6.6'
+  ANDROID_VER: android15
+  CCACHE_MAXSIZE: 4G
+  CCACHE_COMPILERCHECK: content
+  KBUILD_BUILD_TIMESTAMP: '1970-01-01'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: WildKernels actions
+        uses: actions/checkout@v5
+        with:
+          repository: WildKernels/Samsung_KernelSU_SUSFS
+          ref: fe9b3f0607b8aabd3e596f15d70f4f025ddc6087
+
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19 dwarves flex bison bc libssl-dev libelf-dev cpio rsync zip ccache gawk
+
+      - name: WildKernels patches and AnyKernel3
+        uses: ./.github/actions/dependencies
+
+      - name: Kernel source and paths
+        run: |
+          git clone --depth 1 -b bringup https://github.com/ExtremeXT/flop_s5e8825_kernel-6.6 xt
+          latest() { git ls-remote "https://github.com/$1" "${2:-HEAD}" | head -n1 | cut -f1; }
+          {
+            echo "CONFIG=xt"
+            echo "COMMON=$GITHUB_WORKSPACE/xt"
+            echo "GKI_DEFCONFIG=$GITHUB_WORKSPACE/xt/arch/arm64/configs/r11s_defconfig"
+            echo "ROOT=$GITHUB_WORKSPACE"
+            echo "ANYKERNEL3=$GITHUB_WORKSPACE/AnyKernel3"
+            echo "KERNEL_PATCHES=$GITHUB_WORKSPACE/kernel_patches"
+            echo "CCACHE_DIR=$GITHUB_WORKSPACE/.ccache"
+            echo "ROOT_COMMIT=$(latest pershoot/KernelSU-Next refs/heads/dev-susfs)"
+            echo "NOMOUNT_COMMIT=$(latest maxsteeel/nomount)"
+            echo "BBG_COMMIT=$(latest vc-teahouse/Baseband-guard)"
+          } >> "$GITHUB_ENV"
+
+      - name: KernelSU Next
+        uses: ./.github/actions/root-setup
+        with:
+          flavor: next
+          susfs: 'true'
+
+      - name: Move STLOG include aside for SUSFS
+        run: sed -i '/^#ifdef CONFIG_PROC_STLOG$/{N;N;N;/fslog\.h/d}' "$COMMON/fs/namespace.c"
+
+      - name: SUSFS
+        uses: ./.github/actions/susfs-patches
+        with:
+          flavor: next
+
+      - name: Restore STLOG include and check rejects
+        run: |
+          cd "$COMMON"
+          sed -i '/^\/\* Maximum number of mounts in a mount namespace \*\/$/i #ifdef CONFIG_PROC_STLOG\n#include <linux/fslog.h>\n#endif\n' fs/namespace.c
+          if [ -n "$(find . -name '*.rej')" ]; then find . -name '*.rej' -exec cat {} +; exit 1; fi
+
+      - name: NoMount
+        if: inputs.nomount
+        uses: ./.github/actions/nomount
+      - name: Baseband Guard
+        if: inputs.bbg
+        uses: ./.github/actions/bbg
+      - name: Unicode fix
+        if: inputs.unicodefix
+        uses: ./.github/actions/unicode
+      - name: Droidspaces
+        if: inputs.droidspaces
+        uses: ./.github/actions/droidspaces
+      - name: USB Arsenal
+        if: inputs.usb_arsenal
+        uses: ./.github/actions/usb-arsenal
+      - name: NTsync
+        if: inputs.ntsync
+        uses: ./.github/actions/ntsync
+      - name: BBRv3
+        if: inputs.bbrv3
+        uses: ./.github/actions/bbrv3
+      - name: IP set and IPv6 NAT
+        if: inputs.ipv6_nat
+        uses: ./.github/actions/IPv6_NAT
+      - name: TTL
+        if: inputs.ttl
+        uses: ./.github/actions/TTL
+      - name: Common configs
+        uses: ./.github/actions/configs
+      - name: Kernel name
+        uses: ./.github/actions/kernel-name
+      - name: Protected exports
+        uses: ./.github/actions/abi-export
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-6.6-${{ github.run_id }}
+          restore-keys: ccache-6.6-
+
+      - name: Build
+        run: |
+          cd "$COMMON"
+          MK="make ARCH=arm64 LLVM=-19 O=out"
+          $MK r11s_defconfig
+          $MK CC="ccache clang-19" -j"$(nproc)" Image
+          ccache -s
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|NOMOUNT|BBG|NTSYNC|TCP_CONG_BBR3)=' out/.config
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-6.6-${{ github.run_id }}
+
+      - name: Package AnyKernel3
+        run: cp "$COMMON/out/arch/arm64/boot/Image" "$ANYKERNEL3/Image" && rm -rf "$ANYKERNEL3/.git"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: WildKernel-r11s-6.6-AnyKernel3
+          path: AnyKernel3/**
+
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: rejects
+          path: xt/**/*.rej
+          if-no-files-found: ignore
