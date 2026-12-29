@@ -30,18 +30,27 @@ jobs:
           repository: WildKernels/Samsung_KernelSU_SUSFS
           ref: fe9b3f0607b8aabd3e596f15d70f4f025ddc6087
 
-      - name: Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential libncurses6 libxml2 libzstd1 zlib1g-dev dwarves flex bison bc libssl-dev libelf-dev cpio rsync zip ccache gawk
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Install Android Clang r596125 on the runner
+      - name: Prepare Docker build context
         run: |
+          mkdir -p "$RUNNER_TEMP/r11s-builder"
+          cat > "$RUNNER_TEMP/r11s-builder/Dockerfile" <<'DOCKERFILE'
+          FROM ubuntu:24.04
+          SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              ca-certificates curl git make build-essential libncurses6 libxml2 libzstd1 zlib1g-dev \
+              dwarves flex bison bc libssl-dev libelf-dev cpio rsync zip unzip ccache gawk \
+              python3 python3-pyelftools perl file kmod xz-utils lz4 zstd libdw-dev \
+              libcap-dev libunwind8 openssl pkg-config diffutils findutils patch jq && \
+              rm -rf /var/lib/apt/lists/*
+          RUN <<'INSTALL'
           set -euo pipefail
-          tc="$RUNNER_TEMP/clang-r596125"
+          tc=/opt/clang-r596125
           mkdir -p "$tc"
-          archive="$RUNNER_TEMP/clang.tar.gz"
-          upstream="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
+          archive=/tmp/clang.tar.gz
+          upstream=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
           rev=a73974b3b48487f5680d93888cb43d1d0ef815ba
           if ! curl -fsSL --retry 2 "$upstream/+archive/$rev/clang-r596125.tar.gz" -o "$archive" || ! gzip -t "$archive"; then
             mirror=https://github.com/jaymvictorino/clang-r596125-mirror/releases/download/v0.0.1
@@ -50,11 +59,21 @@ jobs:
           fi
           tar -xzf "$archive" -C "$tc"
           rm "$archive"
-          "$tc/bin/clang" --version | tee "$RUNNER_TEMP/compiler.txt"
-          grep -F 'clang version 22.0.2' "$RUNNER_TEMP/compiler.txt"
-          grep -F 'r596125' "$RUNNER_TEMP/compiler.txt"
-          echo "$tc/bin" >> "$GITHUB_PATH"
-          echo "LLVM_BIN=$tc/bin" >> "$GITHUB_ENV"
+          "$tc/bin/clang" --version | tee /tmp/compiler.txt
+          grep -F 'clang version 22.0.2' /tmp/compiler.txt
+          grep -F 'r596125' /tmp/compiler.txt
+          INSTALL
+          ENV PATH="/opt/clang-r596125/bin:${PATH}"
+          DOCKERFILE
+
+      - name: Cache Android Clang and build dependencies with Docker
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/r11s-builder
+          load: true
+          tags: r11s-builder:r596125
+          cache-from: type=gha,scope=r11s-clang-r596125-v1
+          cache-to: type=gha,scope=r11s-clang-r596125-v1,mode=max,timeout=20m,ignore-error=true
 
       - name: WildKernels patches and AnyKernel3
         uses: ./.github/actions/dependencies
@@ -138,20 +157,41 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-r11s-r596125-${{ github.run_id }}
+          key: ccache-r11s-r596125-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ccache-r11s-r596125-
 
-      - name: Build
+      - name: Build with Docker and restored ccache
         run: |
-          cd "$COMMON"
           set -euo pipefail
+          mkdir -p "$CCACHE_DIR"
+          docker run --rm -i --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$COMMON" \
+            -e HOME=/tmp -e CCACHE_DIR -e CCACHE_MAXSIZE -e CCACHE_COMPILERCHECK \
+            -e KBUILD_BUILD_TIMESTAMP -e KBUILD_BUILD_USER=runner -e KBUILD_BUILD_HOST=github \
+            -e GKI_DEFCONFIG -e COMMON -e ROOT -e KERNEL_VER -e ANDROID_VER \
+            r11s-builder:r596125 bash -euo pipefail -s <<'BUILD'
+          LLVM_BIN=/opt/clang-r596125/bin
+          clang --version
+          ccache -z
+          trap 'ccache -s' EXIT
           mk=(make ARCH=arm64 O=out LLVM="$LLVM_BIN/" CC="ccache $LLVM_BIN/clang")
           "${mk[@]}" r11s_defconfig
+          # USB Arsenal enables generic RNDIS. Samsung provides its own vendor module.
+          scripts/config --file out/.config --disable USB_CONFIGFS_RNDIS --disable USB_F_RNDIS \
+            --module USB_CONFIGFS_RNDIS_MP --module USB_F_RNDIS_MP
+          "${mk[@]}" olddefconfig
           for opt in MODVERSIONS CC_HAS_COUNTED_BY KSU KSU_SUSFS; do
             grep -qx "CONFIG_${opt}=y" out/.config || { echo "::error::CONFIG_$opt must be enabled"; exit 1; }
           done
+          if grep -Eq '^CONFIG_USB_(CONFIGFS|F)_RNDIS=[ym]$' out/.config; then
+            echo "::error::Generic RNDIS conflicts with Samsung usb_f_rndis_mp.ko"
+            exit 1
+          fi
+          for opt in USB_CONFIGFS_RNDIS_MP USB_F_RNDIS_MP; do
+            grep -qx "CONFIG_${opt}=m" out/.config || { echo "::error::CONFIG_$opt must remain modular"; exit 1; }
+          done
           "${mk[@]}" -j"$(nproc)" Image
-          ccache -s
+          BUILD
 
       - name: Check changed exports against original r11s boot image
         run: |
@@ -178,6 +218,8 @@ jobs:
           for line in Path("vmlinux.symvers").read_text().splitlines():
               crc, symbol, *_ = line.split()
               actual[symbol] = int(crc, 16)
+          if "rndis_add_hdr" in actual:
+              raise SystemExit("rndis_add_hdr must be provided by Samsung usb_f_rndis_mp.ko")
           errors = []
           for name, crc in expected.items():
               value = actual.get(name)
@@ -206,7 +248,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ccache-r11s-r596125-${{ github.run_id }}
+          key: ccache-r11s-r596125-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Package AnyKernel3
         run: cp "$COMMON/out/arch/arm64/boot/Image" "$ANYKERNEL3/Image" && rm -rf "$ANYKERNEL3/.git"
