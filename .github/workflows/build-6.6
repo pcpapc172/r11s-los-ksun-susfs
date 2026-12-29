@@ -1,0 +1,81 @@
+name: r11s KSUN + SUSFS (unofficial)
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      MAKEARGS: ARCH=arm64 LLVM=-19 O=out
+    steps:
+      - name: Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19 dwarves flex bison bc libssl-dev libelf-dev cpio rsync zip
+
+      - name: Sources
+        run: |
+          git clone --depth 1 -b bringup https://github.com/ExtremeXT/flop_s5e8825_kernel-6.6 kernel
+          git clone -b dev-susfs https://github.com/pershoot/KernelSU-Next kernel/KernelSU-Next
+          git clone -b gki-android15-6.6-dev https://gitlab.com/pershoot/susfs4ksu susfs ||
+            git clone -b gki-android15-6.6 https://gitlab.com/simonpunk/susfs4ksu susfs
+          git -C susfs log -1 --oneline
+          git -C kernel/KernelSU-Next log -1 --oneline
+
+      - name: Integrate KSUN and SUSFS
+        working-directory: kernel
+        run: |
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+          cp ../susfs/kernel_patches/fs/* fs/
+          cp ../susfs/kernel_patches/include/linux/* include/linux/
+          patch -p1 --no-backup-if-mismatch < ../susfs/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch
+          : > android/abi_gki_protected_exports_aarch64
+
+      - name: Build
+        working-directory: kernel
+        run: |
+          make $MAKEARGS r11s_defconfig
+          ./scripts/config --file out/.config -e KSU -e KSU_SUSFS
+          make $MAKEARGS olddefconfig
+          grep -q '^CONFIG_KSU=y' out/.config
+          grep -q '^CONFIG_KSU_SUSFS=y' out/.config
+          make $MAKEARGS -j$(nproc) Image
+
+      - name: Package AnyKernel3
+        run: |
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 ak3
+          cd ak3
+          rm -rf .git .github README.md
+          cat > anykernel.sh <<'AK'
+          properties() { '
+          kernel.string=r11s KSUN+SUSFS unofficial
+          do.devicecheck=1
+          do.modules=0
+          do.cleanup=1
+          device.name1=r11s
+          '; }
+          BLOCK=/dev/block/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          AK
+          cp ../kernel/out/arch/arm64/boot/Image .
+          zip -r9 ../r11s-ksun-susfs.zip .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r11s-ksun-susfs
+          path: |
+            r11s-ksun-susfs.zip
+            kernel/out/.config
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: rejects
+          path: kernel/**/*.rej
+          if-no-files-found: ignore
