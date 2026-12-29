@@ -6,11 +6,22 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       MAKEARGS: ARCH=arm64 LLVM=-19 O=out
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 3G
+      CCACHE_COMPILERCHECK: content
+      KBUILD_BUILD_TIMESTAMP: '1970-01-01'
     steps:
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 lld-19 llvm-19 dwarves flex bison bc libssl-dev libelf-dev cpio rsync zip
+          sudo apt-get install -y clang-19 lld-19 llvm-19 dwarves flex bison bc libssl-dev libelf-dev cpio rsync zip ccache
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-6.6-${{ github.run_id }}
+          restore-keys: ccache-6.6-
 
       - name: Sources
         run: |
@@ -29,7 +40,11 @@ jobs:
           sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
           cp ../susfs/kernel_patches/fs/* fs/
           cp ../susfs/kernel_patches/include/linux/* include/linux/
-          patch -p1 --no-backup-if-mismatch < ../susfs/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch
+          # SUSFS expects no STLOG block here: move it aside, patch, put it back
+          sed -i '/^#ifdef CONFIG_PROC_STLOG$/{N;N;N;/fslog\.h/d}' fs/namespace.c
+          patch -p1 --no-backup-if-mismatch < ../susfs/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch ||
+            { find . -name '*.rej' -exec cat {} +; exit 1; }
+          sed -i '/^\/\* Maximum number of mounts in a mount namespace \*\/$/i #ifdef CONFIG_PROC_STLOG\n#include <linux/fslog.h>\n#endif\n' fs/namespace.c
           : > android/abi_gki_protected_exports_aarch64
 
       - name: Build
@@ -40,7 +55,15 @@ jobs:
           make $MAKEARGS olddefconfig
           grep -q '^CONFIG_KSU=y' out/.config
           grep -q '^CONFIG_KSU_SUSFS=y' out/.config
-          make $MAKEARGS -j$(nproc) Image
+          make $MAKEARGS CC="ccache clang-19" -j$(nproc) Image
+          ccache -s
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-6.6-${{ github.run_id }}
 
       - name: Package AnyKernel3
         run: |
