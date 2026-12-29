@@ -212,12 +212,11 @@ jobs:
             grep -qx "CONFIG_${opt}=m" out/.config || { echo "::error::CONFIG_$opt must remain modular"; exit 1; }
           done
           "${mk[@]}" -j"$(nproc)" Image
-          "${mk[@]}" -j"$(nproc)" \
-            net/rfkill/rfkill.ko net/wireless/cfg80211.ko \
-            drivers/wlan/platform/cnss_utils/cnss_utils.ko \
-            drivers/wlan/platform/cnss_genl/cnss_nl.ko \
-            drivers/wlan/platform/cnss_prealloc/cnss_prealloc.ko \
-            drivers/wlan/platform/cnss2/cnss2.ko \
+          vendor_symvers="$ROOT/awdl-port/airdrop/vendor-wlan.symvers"
+          test -s "$vendor_symvers"
+          # The installed vendor modules supply these exports at runtime.
+          # Keep modpost's unresolved, namespace, and GPL checks enabled.
+          "${mk[@]}" -j"$(nproc)" MODPOST="scripts/mod/modpost -i $vendor_symvers" \
             drivers/wlan/qcacld-3.0/wlan.ko
           mod=out/drivers/wlan/qcacld-3.0/wlan.ko
           test "$(modinfo -F name "$mod")" = wlan
