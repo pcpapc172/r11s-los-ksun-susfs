@@ -33,14 +33,39 @@ jobs:
       - name: Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19 lld-19 llvm-19 dwarves flex bison bc libssl-dev libelf-dev cpio rsync zip ccache gawk
+          sudo apt-get install -y build-essential libncurses6 libxml2 libzstd1 zlib1g-dev dwarves flex bison bc libssl-dev libelf-dev cpio rsync zip ccache gawk
+
+      - name: Install Android Clang r596125 on the runner
+        run: |
+          set -euo pipefail
+          tc="$RUNNER_TEMP/clang-r596125"
+          mkdir -p "$tc"
+          archive="$RUNNER_TEMP/clang.tar.gz"
+          upstream="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
+          rev=a73974b3b48487f5680d93888cb43d1d0ef815ba
+          if ! curl -fsSL --retry 2 "$upstream/+archive/$rev/clang-r596125.tar.gz" -o "$archive" || ! gzip -t "$archive"; then
+            mirror=https://github.com/jaymvictorino/clang-r596125-mirror/releases/download/v0.0.1
+            curl -fsSL --retry 3 "$mirror/linux-x86-refs-heads-mirror-goog-main-llvm-toolchain-source-clang-r596125.tar.gz" -o "$archive"
+            echo "7be851f1a56300d5a6ac4a3b4bd97eb83755a22819b7d89f2c1e13005351a299  $archive" | sha256sum -c -
+          fi
+          tar -xzf "$archive" -C "$tc"
+          rm "$archive"
+          "$tc/bin/clang" --version | tee "$RUNNER_TEMP/compiler.txt"
+          grep -F 'clang version 22.0.2' "$RUNNER_TEMP/compiler.txt"
+          grep -F 'r596125' "$RUNNER_TEMP/compiler.txt"
+          echo "$tc/bin" >> "$GITHUB_PATH"
+          echo "LLVM_BIN=$tc/bin" >> "$GITHUB_ENV"
 
       - name: WildKernels patches and AnyKernel3
         uses: ./.github/actions/dependencies
 
       - name: Kernel source and paths
         run: |
-          git clone --depth 1 -b bringup https://github.com/ExtremeXT/flop_s5e8825_kernel-6.6 xt
+          # Fetch only the exact bringup revision on the GitHub runner.
+          git init -q xt
+          git -C xt remote add origin https://github.com/ExtremeXT/flop_s5e8825_kernel-6.6
+          git -C xt fetch --depth=1 origin 7977624ee5299ddede421dbc16afdda102c53adc
+          git -C xt checkout -q -b bringup FETCH_HEAD
           latest() { git ls-remote "https://github.com/$1" "${2:-HEAD}" | head -n1 | cut -f1; }
           {
             echo "CONFIG=xt"
@@ -113,24 +138,75 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-6.6-${{ github.run_id }}
-          restore-keys: ccache-6.6-
+          key: ccache-r11s-r596125-${{ github.run_id }}
+          restore-keys: ccache-r11s-r596125-
 
       - name: Build
         run: |
           cd "$COMMON"
-          MK="make ARCH=arm64 LLVM=-19 O=out"
-          $MK r11s_defconfig
-          $MK CC="ccache clang-19" -j"$(nproc)" Image
+          set -euo pipefail
+          mk=(make ARCH=arm64 O=out LLVM="$LLVM_BIN/" CC="ccache $LLVM_BIN/clang")
+          "${mk[@]}" r11s_defconfig
+          for opt in MODVERSIONS CC_HAS_COUNTED_BY KSU KSU_SUSFS; do
+            grep -qx "CONFIG_${opt}=y" out/.config || { echo "::error::CONFIG_$opt must be enabled"; exit 1; }
+          done
+          "${mk[@]}" -j"$(nproc)" Image
           ccache -s
-          grep -E '^CONFIG_(KSU|KSU_SUSFS|NOMOUNT|BBG|NTSYNC|TCP_CONG_BBR3)=' out/.config
+
+      - name: Check changed exports against original r11s boot image
+        run: |
+          cd "$COMMON/out"
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          expected = {
+              "__io_uring_cmd_do_in_task": 0x3dd33e20,
+              "devm_of_icc_get": 0x44dd44d0,
+              "icc_disable": 0xc06e62d7,
+              "icc_enable": 0x68d0ecd6,
+              "icc_get_name": 0x1ae2c5fc,
+              "icc_put": 0x726ed483,
+              "icc_set_bw": 0x55a03b91,
+              "icc_set_tag": 0xc4c4de5f,
+              "io_uring_cmd_do_in_task_lazy": 0xee1c81b7,
+              "io_uring_cmd_done": 0xdfbda9a8,
+              "io_uring_cmd_import_fixed": 0xc909fd5e,
+              "io_uring_cmd_sock": 0xaadcb589,
+              "of_icc_get": 0x8cc4b1b5,
+              "of_icc_get_by_index": 0x2348a137,
+          }
+          actual = {}
+          for line in Path("vmlinux.symvers").read_text().splitlines():
+              crc, symbol, *_ = line.split()
+              actual[symbol] = int(crc, 16)
+          errors = []
+          for name, crc in expected.items():
+              value = actual.get(name)
+              observed = "missing" if value is None else f"{value:#010x}"
+              print(f"{name}: expected {crc:#010x}, built {observed}")
+              if value != crc:
+                  errors.append(name)
+          if errors:
+              raise SystemExit("Incompatible kernel exports: " + ", ".join(errors))
+          PYTHON
+
+      - name: Save build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: r11s-abi-diagnostics
+          include-hidden-files: true
+          if-no-files-found: ignore
+          path: |
+            xt/out/.config
+            xt/out/vmlinux.symvers
+            xt/out/include/config/kernel.release
 
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ccache-6.6-${{ github.run_id }}
+          key: ccache-r11s-r596125-${{ github.run_id }}
 
       - name: Package AnyKernel3
         run: cp "$COMMON/out/arch/arm64/boot/Image" "$ANYKERNEL3/Image" && rm -rf "$ANYKERNEL3/.git"
