@@ -1941,15 +1941,14 @@ index 0000000..1ed2acd
 +#endif /* _WMA_AWDL_BRIDGE_H_ */
 diff --git a/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_block_ack.h b/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_block_ack.h
 new file mode 100644
-index 0000000..63429e7
+index 0000000..db9882d
 --- /dev/null
 +++ b/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_block_ack.h
-@@ -0,0 +1,363 @@
+@@ -0,0 +1,362 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* Optional, single-peer RX Block ACK on the dedicated channel 149 AWDL NDI. */
 +
 +#include <asm/unaligned.h>
-+#include <net/ieee80211_radiotap.h>
 +
 +#define AWDL_BA_FREQ 5745
 +#define AWDL_BA_TID 0
@@ -2312,7 +2311,16 @@ diff --git a/drivers/wlan/qcacld-3.0/core/wma/src/wma_data.c b/drivers/wlan/qcac
 index b19fb66..cd16d91 100644
 --- a/drivers/wlan/qcacld-3.0/core/wma/src/wma_data.c
 +++ b/drivers/wlan/qcacld-3.0/core/wma/src/wma_data.c
-@@ -3149,3 +3149,6 @@ bool wma_is_roam_in_progress(uint32_t vdev_id)
+@@ -25,6 +25,8 @@
+ /* Header files */
+ 
++#include <net/ieee80211_radiotap.h>
++
+ #include "wma.h"
+ #include "enet.h"
+ #include "wma_api.h"
+ #include "cds_api.h"
+@@ -3149,3 +3151,6 @@ bool wma_is_roam_in_progress(uint32_t vdev_id)
  
  	return wlan_cm_is_vdev_roam_started(wma->interfaces[vdev_id].vdev);
  }
