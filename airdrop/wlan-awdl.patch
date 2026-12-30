@@ -1923,3 +1923,27 @@ index 14240ad..628b995 100644
  			cdp_update_mac_id(dp_soc, rsp->vdev_id, mac_id);
  	}
  
+diff --git a/drivers/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c b/drivers/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
+index f80c14e..8b692bb 100644
+--- a/drivers/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
++++ b/drivers/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_tx_rx.c
+@@ -1323,8 +1323,8 @@ QDF_STATUS wlan_hdd_init_mon_link(struct hdd_context *hdd_ctx,
+ 		return QDF_STATUS_E_INVAL;
+ 	}
+ 
+-	WLAN_ADDR_COPY(sta_desc.peer_addr.bytes,
+-		       link_info->link_addr.bytes);
++	/* Match the self peer created for this firmware vdev. */
++	WLAN_ADDR_COPY(sta_desc.peer_addr.bytes, wlan_vdev_mlme_get_macaddr(vdev));
+ 
+ 	qdf_status = ucfg_dp_mon_register_txrx_ops(vdev);
+ 	if (QDF_STATUS_SUCCESS != qdf_status) {
+@@ -1345,7 +1345,7 @@ QDF_STATUS wlan_hdd_init_mon_link(struct hdd_context *hdd_ctx,
+ 	}
+ 
+ 	qdf_status = sme_create_mon_session(hdd_ctx->mac_handle,
+-					    link_info->link_addr.bytes,
++					    sta_desc.peer_addr.bytes,
+ 					    link_info->vdev_id);
+ 	if (QDF_STATUS_SUCCESS != qdf_status) {
+ 		hdd_err("sme_create_mon_session() failed to register. Status= %d [0x%08X]",
