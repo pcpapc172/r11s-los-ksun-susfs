@@ -1,5 +1,5 @@
 diff --git a/drivers/wlan/qca-wifi-host-cmn/dp/wifi3.0/monitor/dp_mon_filter.c b/drivers/wlan/qca-wifi-host-cmn/dp/wifi3.0/monitor/dp_mon_filter.c
-index 370a4a9..273f9b0 100644
+index 370a4a9..5e85655 100644
 --- a/drivers/wlan/qca-wifi-host-cmn/dp/wifi3.0/monitor/dp_mon_filter.c
 +++ b/drivers/wlan/qca-wifi-host-cmn/dp/wifi3.0/monitor/dp_mon_filter.c
 @@ -332,6 +332,49 @@ dp_update_num_mac_rings(struct dp_soc *soc, int *mon_mac_rings)
@@ -52,14 +52,23 @@ index 370a4a9..273f9b0 100644
  QDF_STATUS
  dp_mon_ht2_rx_ring_cfg(struct dp_soc *soc,
  		       struct dp_pdev *pdev,
-@@ -349,6 +392,22 @@ dp_mon_ht2_rx_ring_cfg(struct dp_soc *soc,
+@@ -342,18 +385,39 @@ dp_mon_ht2_rx_ring_cfg(struct dp_soc *soc,
+ 	int max_mac_rings = wlan_cfg_get_num_mac_rings(pdev->wlan_cfg_ctx);
+ 	QDF_STATUS status = QDF_STATUS_SUCCESS;
+ 	uint32_t target_type = hal_get_target_type(soc->hal_soc);
++	bool awdl_shared_rx = target_type == TARGET_TYPE_QCA6490 &&
++		!soc->wlan_cfg_ctx->rxdma1_enable && hdd_awdl_mon_coexist_owned();
++	struct htt_rx_ring_tlv_filter awdl_filter;
+ 
++	/* AWDL also needs the shared RXDMA filter while a station is active. */
+ 	if (srng_type == DP_MON_FILTER_SRNG_TYPE_RXDMA_BUF &&
+-	    dp_mon_skip_filter_config(soc)) {
++	    !awdl_shared_rx && dp_mon_skip_filter_config(soc)) {
+ 		dp_mon_filter_info("skip rxdma_buf filter cfg for lpc mode");
  		return QDF_STATUS_SUCCESS;
  	}
  
-+	struct htt_rx_ring_tlv_filter awdl_filter;
-+
-+	if (hal_get_target_type(soc->hal_soc) == TARGET_TYPE_QCA6490 &&
-+	    !soc->wlan_cfg_ctx->rxdma1_enable && hdd_awdl_mon_coexist_owned()) {
++	if (awdl_shared_rx) {
 +		awdl_filter = *tlv_filter;
 +		if (srng_type == DP_MON_FILTER_SRNG_TYPE_RXDMA_BUF)
 +			dp_mon_qca6490_sta_filter(soc, &awdl_filter);
@@ -75,6 +84,28 @@ index 370a4a9..273f9b0 100644
  	/*
  	 * Overwrite the max_mac_rings for the status rings.
  	 */
+-	if (srng_type == DP_MON_FILTER_SRNG_TYPE_RXDMA_MONITOR_STATUS)
+-		dp_update_num_mac_rings(soc, &max_mac_rings);
++	if (srng_type == DP_MON_FILTER_SRNG_TYPE_RXDMA_MONITOR_STATUS) {
++		if (awdl_shared_rx)
++			dp_update_num_mac_rings_for_dbs(soc, &max_mac_rings);
++		else
++			dp_update_num_mac_rings(soc, &max_mac_rings);
++	}
+ 
+ 	dp_mon_filter_info("%pK: srng type %d Max_mac_rings %d ",
+ 			   soc, srng_type, max_mac_rings);
+@@ -428,6 +492,10 @@ dp_mon_ht2_rx_ring_cfg(struct dp_soc *soc,
+ 					     hal_ring_hdl, hal_ring_type,
+ 					     ring_buf_size,
+ 					     tlv_filter);
++		if (hdd_awdl_mon_coexist_owned())
++			pr_info_ratelimited("AWDL RX: target=%u shared=%u ring=%u mac=%d lmac=%d ret=%d\n",
++					    target_type, awdl_shared_rx, srng_type,
++					    mac_for_pdev, lmac_id, status);
+ 		if (status != QDF_STATUS_SUCCESS)
+ 			return status;
+ 	}
 diff --git a/drivers/wlan/qcacld-3.0/components/target_if/p2p/src/target_if_p2p.c b/drivers/wlan/qcacld-3.0/components/target_if/p2p/src/target_if_p2p.c
 index bd7e526..209072e 100644
 --- a/drivers/wlan/qcacld-3.0/components/target_if/p2p/src/target_if_p2p.c
@@ -146,7 +177,7 @@ new file mode 100644
 index 0000000..ad425e2
 --- /dev/null
 +++ b/drivers/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_awdl.h
-@@ -0,0 +1,517 @@
+@@ -0,0 +1,519 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Concurrent r11s AWDL controller for awdlmon0 + NDI vdev.
@@ -259,6 +290,8 @@ index 0000000..ad425e2
 +	qdf_mem_copy(mac_addr.bytes, new_mac, ETH_ALEN);
 +	if (qdf_mem_cmp(mon->mac_addr.bytes, mac_addr.bytes, ETH_ALEN)) {
 +		hdd_update_dynamic_mac(hdd_ctx, &mon->mac_addr, &mac_addr);
++		ucfg_dp_update_intf_mac(hdd_ctx->psoc, &mon->mac_addr, &mac_addr,
++					mon->deflink->vdev);
 +		qdf_mem_copy(mon->mac_addr.bytes, mac_addr.bytes, ETH_ALEN);
 +	}
 +	qdf_net_update_net_device_dev_addr(mon->dev, mac_addr.bytes, ETH_ALEN);
