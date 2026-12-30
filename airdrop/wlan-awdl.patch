@@ -968,10 +968,10 @@ index 85f90e5..3085c4a 100644
 +}
 diff --git a/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_bridge.h b/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_bridge.h
 new file mode 100644
-index 0000000..b3481da
+index 0000000..1ed2acd
 --- /dev/null
 +++ b/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_bridge.h
-@@ -0,0 +1,958 @@
+@@ -0,0 +1,967 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Concurrent SM8750 peach_v2 AWDL raw 802.11 TX bridge & RX MAC filter.
@@ -1658,6 +1658,8 @@ index 0000000..b3481da
 +	return rc;
 +}
 +
++#include "wma_awdl_block_ack.h"
++
 +int wma_awdl_bridge_start(struct wlan_objmgr_vdev *ndi_vdev,
 +			  struct net_device *mon_dev, uint16_t freq)
 +{
@@ -1681,6 +1683,7 @@ index 0000000..b3481da
 +		awdl_bridge_dev = mon_dev;
 +		awdl_bridge_accepting = true;
 +		spin_unlock_irqrestore(&awdl_bridge_lock, flags);
++		awdl_ba_start(mon_dev, freq);
 +		mutex_unlock(&awdl_bridge_lifecycle);
 +		return 0;
 +	}
@@ -1704,6 +1707,7 @@ index 0000000..b3481da
 +	awdl_bridge_accepting = true;
 +	spin_unlock_irqrestore(&awdl_bridge_lock, flags);
 +
++	awdl_ba_start(mon_dev, freq);
 +	pr_info("AWDLBRIDGE: started ndi_vdev=%u mon=%s freq=%u\n",
 +		id, mon_dev->name, freq);
 +	mutex_unlock(&awdl_bridge_lifecycle);
@@ -1716,9 +1720,13 @@ index 0000000..b3481da
 +
 +	if (!freq)
 +		return -EINVAL;
++	mutex_lock(&awdl_bridge_lifecycle);
 +	spin_lock_irqsave(&awdl_bridge_lock, flags);
 +	awdl_bridge_freq = freq;
 +	spin_unlock_irqrestore(&awdl_bridge_lock, flags);
++	if (awdl_bridge_wq)
++		awdl_ba_start(awdl_bridge_dev, freq);
++	mutex_unlock(&awdl_bridge_lifecycle);
 +	return 0;
 +}
 +
@@ -1744,6 +1752,7 @@ index 0000000..b3481da
 +		reinit_completion(&awdl_bridge_drain_comp);
 +	spin_unlock_irqrestore(&awdl_bridge_lock, flags);
 +
++	awdl_ba_stop();
 +	hrtimer_cancel(&awdl_collect_timer);
 +	queue_work(wq, &awdl_bridge_work);
 +	flush_workqueue(wq);
@@ -1930,6 +1939,375 @@ index 0000000..b3481da
 +MODULE_PARM_DESC(awdl_tx_stats, "AWDL TX bridge and RX MAC filter counters");
 +
 +#endif /* _WMA_AWDL_BRIDGE_H_ */
+diff --git a/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_block_ack.h b/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_block_ack.h
+new file mode 100644
+index 0000000..63429e7
+--- /dev/null
++++ b/drivers/wlan/qcacld-3.0/core/wma/src/wma_awdl_block_ack.h
+@@ -0,0 +1,363 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Optional, single-peer RX Block ACK on the dedicated channel 149 AWDL NDI. */
++
++#include <asm/unaligned.h>
++#include <net/ieee80211_radiotap.h>
++
++#define AWDL_BA_FREQ 5745
++#define AWDL_BA_TID 0
++#define AWDL_BA_WINDOW 64
++#define AWDL_BA_ACTION_LEN 33
++
++static const u8 awdl_ba_bssid[ETH_ALEN] = { 0x00, 0x25, 0x00, 0xff, 0x94, 0x73 };
++static u8 awdl_ba_peer[ETH_ALEN];
++static DEFINE_SPINLOCK(awdl_ba_lock);
++static DECLARE_COMPLETION(awdl_ba_tx_done);
++static qdf_nbuf_t awdl_ba_tx_buf;
++static bool awdl_ba_peer_created;
++static bool awdl_ba_running;
++static bool awdl_ba_request_pending;
++static u8 awdl_ba_request[AWDL_BA_ACTION_LEN];
++static atomic64_t awdl_ba_ampdu = ATOMIC64_INIT(0);
++
++static int awdl_ba_peer_set(const char *val, const struct kernel_param *kp)
++{
++	u8 mac[ETH_ALEN];
++	size_t len = strcspn(val, "\n");
++
++	if (len != 17 || (val[len] && val[len + 1]) ||
++	    !mac_pton(val, mac) ||
++	    (!is_zero_ether_addr(mac) && !is_valid_ether_addr(mac)))
++		return -EINVAL;
++
++	mutex_lock(&awdl_bridge_lifecycle);
++	if (awdl_bridge_wq) {
++		mutex_unlock(&awdl_bridge_lifecycle);
++		return -EBUSY;
++	}
++	ether_addr_copy(awdl_ba_peer, mac);
++	mutex_unlock(&awdl_bridge_lifecycle);
++	return 0;
++}
++
++static int awdl_ba_peer_get(char *buf, const struct kernel_param *kp)
++{
++	int len;
++
++	mutex_lock(&awdl_bridge_lifecycle);
++	len = scnprintf(buf, 32, "%pM\n", awdl_ba_peer);
++	mutex_unlock(&awdl_bridge_lifecycle);
++	return len;
++}
++
++static const struct kernel_param_ops awdl_ba_peer_ops = {
++	.set = awdl_ba_peer_set, .get = awdl_ba_peer_get,
++};
++module_param_cb(awdl_ba_peer, &awdl_ba_peer_ops, NULL, 0600);
++MODULE_PARM_DESC(awdl_ba_peer, "Trial AWDL RX Block ACK peer; set while AWDL is stopped (zero disables)");
++
++static bool awdl_ba_ensure_peer(tp_wma_handle wma, void *soc, u8 id)
++{
++	QDF_STATUS status;
++
++	if (awdl_ba_peer_created)
++		return cdp_find_peer_exist_on_vdev(soc, id, awdl_ba_peer);
++	if (cdp_find_peer_exist_on_vdev(soc, id, awdl_ba_peer) ||
++	    cdp_find_peer_exist(soc, WMI_PDEV_ID_SOC, awdl_ba_peer))
++		return false;
++
++	status = wma_create_peer(wma, awdl_ba_peer, WMI_PEER_TYPE_NAN_DATA,
++				 id, NULL, false);
++	pr_info_ratelimited("AWDLBA: create vdev=%u peer=%pM status=%d\n",
++			    id, awdl_ba_peer, status);
++	if (QDF_IS_STATUS_ERROR(status))
++		return false;
++
++	awdl_ba_peer_created = true;
++	if (!cdp_find_peer_exist_on_vdev(soc, id, awdl_ba_peer))
++		return false;
++
++	cdp_peer_state_update(soc, awdl_ba_peer, OL_TXRX_PEER_STATE_CONN);
++	return true;
++}
++
++static QDF_STATUS awdl_ba_tx_complete(void *ctx, qdf_nbuf_t buf, u32 status,
++				      void *tx_compl_params)
++{
++	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
++	int ret = -ENODEV;
++
++	spin_lock_bh(&awdl_ba_lock);
++	if (buf && buf == awdl_ba_tx_buf) {
++		if (soc && !cds_is_driver_recovering())
++			ret = cdp_addba_resp_tx_completion(soc, awdl_ba_peer,
++							  awdl_bridge_id, AWDL_BA_TID,
++							  status);
++		awdl_ba_tx_buf = NULL;
++		complete(&awdl_ba_tx_done);
++		pr_info_ratelimited("AWDLBA: response tx=%u rx_setup=%d\n", status, ret);
++	}
++	spin_unlock_bh(&awdl_ba_lock);
++
++	if (buf)
++		cds_packet_free(buf);
++	return QDF_STATUS_SUCCESS;
++}
++
++static void awdl_ba_respond(struct work_struct *work)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
++	struct wlan_objmgr_peer *peer;
++	struct wmi_mgmt_params mgmt = {};
++	u8 frame[AWDL_BA_ACTION_LEN];
++	u8 *data, token;
++	u16 rx_status, win, timeout;
++	qdf_nbuf_t buf;
++	QDF_STATUS status;
++	u8 id = awdl_bridge_id;
++	int ret;
++
++	spin_lock_bh(&awdl_ba_lock);
++	memcpy(frame, awdl_ba_request, sizeof(frame));
++	awdl_ba_request_pending = false;
++	if (!awdl_ba_running || awdl_ba_tx_buf) {
++		spin_unlock_bh(&awdl_ba_lock);
++		return;
++	}
++	spin_unlock_bh(&awdl_ba_lock);
++
++	if (!wma || !soc || id >= wma->max_bssid ||
++	    wma->interfaces[id].vdev != awdl_bridge_vdev ||
++	    wma->interfaces[id].type != WMI_VDEV_TYPE_NDI ||
++	    cds_is_driver_recovering() ||
++	    !ether_addr_equal(frame + 4, awdl_bridge_dev->dev_addr))
++		return;
++
++	if (frame[25] == WLAN_ACTION_DELBA) {
++		if (awdl_ba_peer_created)
++			cdp_delba_process(soc, awdl_ba_peer, id, AWDL_BA_TID,
++					  get_unaligned_le16(frame + 28));
++		return;
++	}
++
++	if (!awdl_ba_ensure_peer(wma, soc, id))
++		return;
++	ret = cdp_addba_requestprocess(soc, awdl_ba_peer, id, frame[26],
++				       AWDL_BA_TID, get_unaligned_le16(frame + 29),
++				       AWDL_BA_WINDOW, get_unaligned_le16(frame + 31) >> 4);
++	pr_info_ratelimited("AWDLBA: request vdev=%u token=%u ssn=%u setup=%d\n",
++			    id, frame[26], get_unaligned_le16(frame + 31) >> 4, ret);
++	if (ret)
++		return;
++
++	status = cdp_addba_responsesetup(soc, awdl_ba_peer, id, AWDL_BA_TID,
++					&token, &rx_status, &win, &timeout);
++	if (QDF_IS_STATUS_ERROR(status) || rx_status || win <= 1 || win > AWDL_BA_WINDOW)
++		goto discard;
++
++	peer = wlan_objmgr_get_peer_by_mac(wma->psoc, awdl_ba_peer, WLAN_MGMT_NB_ID);
++	if (!peer)
++		goto discard;
++	if (wlan_peer_get_vdev(peer) != awdl_bridge_vdev ||
++	    QDF_IS_STATUS_ERROR(cds_packet_alloc(sizeof(frame), (void **)&data,
++						 (void **)&buf))) {
++		wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
++		goto discard;
++	}
++
++	memset(data, 0, sizeof(frame));
++	data[0] = IEEE80211_STYPE_ACTION;
++	ether_addr_copy(data + 4, frame + 10);
++	ether_addr_copy(data + 10, frame + 4);
++	ether_addr_copy(data + 16, awdl_ba_bssid);
++	data[24] = WLAN_CATEGORY_BACK;
++	data[25] = WLAN_ACTION_ADDBA_RESP;
++	data[26] = token;
++	put_unaligned_le16(rx_status, data + 27);
++	put_unaligned_le16(IEEE80211_ADDBA_PARAM_POLICY_MASK | (win << 6), data + 29);
++	put_unaligned_le16(timeout, data + 31);
++
++	mgmt.tx_frame = buf;
++	mgmt.frm_len = sizeof(frame);
++	mgmt.vdev_id = id;
++	mgmt.pdata = data;
++	mgmt.chanfreq = AWDL_BA_FREQ;
++	mgmt.tx_params_valid = true;
++	wma_update_tx_send_params(&mgmt.tx_param, RATEID_6MBPS);
++	mgmt.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
++	mgmt.use_6mbps = true;
++	mgmt.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
++
++	spin_lock_bh(&awdl_ba_lock);
++	reinit_completion(&awdl_ba_tx_done);
++	awdl_ba_tx_buf = buf;
++	spin_unlock_bh(&awdl_ba_lock);
++
++	status = wlan_mgmt_txrx_mgmt_frame_tx(peer, wma->mac_context, buf,
++					      NULL, awdl_ba_tx_complete,
++					      WLAN_UMAC_COMP_MLME, &mgmt);
++	wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
++	if (QDF_IS_STATUS_ERROR(status))
++		awdl_ba_tx_complete(NULL, buf, WMI_MGMT_TX_COMP_TYPE_DISCARD, NULL);
++	return;
++
++discard:
++	cdp_addba_resp_tx_completion(soc, awdl_ba_peer, id, AWDL_BA_TID,
++				     WMI_MGMT_TX_COMP_TYPE_DISCARD);
++}
++
++static DECLARE_WORK(awdl_ba_work, awdl_ba_respond);
++
++static int awdl_ba_radiotap_flags(const struct sk_buff *skb, int offset,
++				 const struct ieee80211_radiotap_header *rt)
++{
++	u32 present = le32_to_cpu(rt->it_present);
++	__le32 word;
++	int field = sizeof(*rt);
++	u8 flags;
++
++	if (!(present & BIT(IEEE80211_RADIOTAP_FLAGS)))
++		return 0;
++
++	while (present & BIT(IEEE80211_RADIOTAP_EXT)) {
++		if (field + sizeof(word) >= le16_to_cpu(rt->it_len) ||
++		    skb_copy_bits(skb, offset + field, &word, sizeof(word)))
++			return -EINVAL;
++		present = le32_to_cpu(word);
++		field += sizeof(word);
++	}
++	if (le32_to_cpu(rt->it_present) & BIT(IEEE80211_RADIOTAP_TSFT))
++		field = ALIGN(field, 8) + 8;
++	if (field >= le16_to_cpu(rt->it_len) ||
++	    skb_copy_bits(skb, offset + field, &flags, sizeof(flags)))
++		return -EINVAL;
++	return flags;
++}
++
++static int awdl_ba_rx(struct sk_buff *skb, struct net_device *dev,
++		      struct packet_type *type, struct net_device *orig_dev)
++{
++	struct ieee80211_radiotap_header rt;
++	u8 frame[AWDL_BA_ACTION_LEN] = {};
++	int offset = skb_mac_header_was_set(skb) ? skb_mac_offset(skb) : 0;
++	int len, rt_flags;
++	u16 fc, params;
++
++	if (skb->pkt_type == PACKET_OUTGOING ||
++	    skb_copy_bits(skb, offset, &rt, sizeof(rt)) || rt.it_version ||
++	    le16_to_cpu(rt.it_len) < sizeof(rt))
++		goto out;
++
++	rt_flags = awdl_ba_radiotap_flags(skb, offset, &rt);
++	if (rt_flags < 0 || (rt_flags & IEEE80211_RADIOTAP_F_BADFCS))
++		goto out;
++	offset += le16_to_cpu(rt.it_len);
++	len = (int)skb->len - offset;
++	if (rt_flags & IEEE80211_RADIOTAP_F_FCS)
++		len -= 4;
++	len = min_t(int, len, sizeof(frame));
++	if (len < 26 || skb_copy_bits(skb, offset, frame, len) ||
++	    !ether_addr_equal(frame + 4, dev->dev_addr) ||
++	    !ether_addr_equal(frame + 10, awdl_ba_peer) ||
++	    !ether_addr_equal(frame + 16, awdl_ba_bssid))
++		goto out;
++
++	fc = get_unaligned_le16(frame);
++	if (ieee80211_is_data_qos(cpu_to_le16(fc))) {
++		if ((le32_to_cpu(rt.it_present) & BIT(IEEE80211_RADIOTAP_AMPDU_STATUS)) &&
++		    atomic64_inc_return(&awdl_ba_ampdu) == 1)
++			pr_info("AWDLBA: first peer A-MPDU monitor record\n");
++		goto out;
++	}
++
++	if ((fc & ~IEEE80211_FCTL_RETRY) != IEEE80211_STYPE_ACTION ||
++	    frame[24] != WLAN_CATEGORY_BACK)
++		goto out;
++
++	if (frame[25] == WLAN_ACTION_ADDBA_REQ && len >= sizeof(frame)) {
++		params = get_unaligned_le16(frame + 27);
++		if (!(params & IEEE80211_ADDBA_PARAM_POLICY_MASK) ||
++		    ((params >> 2) & 15) != AWDL_BA_TID ||
++		    (params >> 6) != AWDL_BA_WINDOW ||
++		    (get_unaligned_le16(frame + 31) & IEEE80211_SCTL_FRAG))
++			goto out;
++	} else if (frame[25] == WLAN_ACTION_DELBA && len >= 30) {
++		params = get_unaligned_le16(frame + 26);
++		if (!(params & BIT(11)) || (params >> 12) != AWDL_BA_TID)
++			goto out;
++	} else {
++		goto out;
++	}
++
++	spin_lock_bh(&awdl_ba_lock);
++	if (awdl_ba_running && !awdl_ba_request_pending && !awdl_ba_tx_buf) {
++		memcpy(awdl_ba_request, frame, sizeof(frame));
++		awdl_ba_request_pending = true;
++		schedule_work(&awdl_ba_work);
++	}
++	spin_unlock_bh(&awdl_ba_lock);
++
++out:
++	consume_skb(skb);
++	return NET_RX_SUCCESS;
++}
++
++static struct packet_type awdl_ba_tap = {
++	.type = cpu_to_be16(ETH_P_ALL),
++	.func = awdl_ba_rx,
++};
++
++/* Caller holds awdl_bridge_lifecycle and keeps the vdev and monitor alive. */
++static void awdl_ba_stop(void)
++{
++	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
++	QDF_STATUS status;
++
++	if (!awdl_ba_tap.dev)
++		return;
++
++	spin_lock_bh(&awdl_ba_lock);
++	awdl_ba_running = false;
++	spin_unlock_bh(&awdl_ba_lock);
++	dev_remove_pack(&awdl_ba_tap);
++	cancel_work_sync(&awdl_ba_work);
++
++	if (READ_ONCE(awdl_ba_tx_buf) &&
++	    !wait_for_completion_timeout(&awdl_ba_tx_done, msecs_to_jiffies(1000)))
++		pr_warn("AWDLBA: response completion timed out\n");
++
++	spin_lock_bh(&awdl_ba_lock);
++	awdl_ba_tx_buf = NULL;
++	awdl_ba_request_pending = false;
++	spin_unlock_bh(&awdl_ba_lock);
++
++	if (awdl_ba_peer_created && wma && awdl_bridge_id < wma->max_bssid &&
++	    wma->interfaces[awdl_bridge_id].vdev == awdl_bridge_vdev) {
++		status = wma_remove_peer(wma, awdl_ba_peer, awdl_bridge_id,
++					 cds_is_driver_recovering());
++		pr_info("AWDLBA: remove peer vdev=%u status=%d\n", awdl_bridge_id, status);
++	}
++	awdl_ba_peer_created = false;
++	awdl_ba_tap.dev = NULL;
++	pr_info("AWDLBA: stopped ampdu_monitor_records=%lld\n",
++		(long long)atomic64_read(&awdl_ba_ampdu));
++}
++
++static void awdl_ba_start(struct net_device *dev, u16 freq)
++{
++	if (awdl_ba_tap.dev == dev && freq == AWDL_BA_FREQ)
++		return;
++	awdl_ba_stop();
++	if (freq != AWDL_BA_FREQ || is_zero_ether_addr(awdl_ba_peer) ||
++	    ether_addr_equal(dev->dev_addr, awdl_ba_peer) ||
++	    ether_addr_equal(wlan_vdev_mlme_get_macaddr(awdl_bridge_vdev), awdl_ba_peer))
++		return;
++
++	atomic64_set(&awdl_ba_ampdu, 0);
++	awdl_ba_tap.dev = dev;
++	WRITE_ONCE(awdl_ba_running, true);
++	dev_add_pack(&awdl_ba_tap);
++	pr_info("AWDLBA: armed vdev=%u mon=%s peer=%pM\n",
++		awdl_bridge_id, dev->name, awdl_ba_peer);
++}
 diff --git a/drivers/wlan/qcacld-3.0/core/wma/src/wma_data.c b/drivers/wlan/qcacld-3.0/core/wma/src/wma_data.c
 index b19fb66..cd16d91 100644
 --- a/drivers/wlan/qcacld-3.0/core/wma/src/wma_data.c
